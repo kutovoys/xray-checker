@@ -7,11 +7,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -20,9 +22,11 @@ import (
 )
 
 const (
-	telegramAPIURL          = "https://api.telegram.org"
-	telegramMessageMaxBytes = 4000
-	telegramQueueSize       = 16
+	telegramAPIURL              = "https://api.telegram.org"
+	telegramMessageMaxBytes     = 4000
+	telegramQueueSize           = 16
+	telegramRequestTimeout      = 15 * time.Second
+	telegramTLSHandshakeTimeout = 5 * time.Second
 )
 
 // TelegramNotifier sends one grouped status report to every configured Telegram
@@ -37,6 +41,8 @@ type TelegramNotifier struct {
 	showSubscription  bool
 	messageQueue      chan []string
 	queueMu           sync.Mutex
+	proxyMu           sync.Mutex
+	lastProxyURL      string
 }
 
 type telegramChat struct {
@@ -58,7 +64,7 @@ func NewTelegramNotifier(token string, chatIDs []string, proxyURLsProvider func(
 	notifier := &TelegramNotifier{
 		token:             token,
 		chats:             chats,
-		client:            &http.Client{Timeout: 10 * time.Second},
+		client:            &http.Client{Timeout: telegramRequestTimeout},
 		apiURL:            telegramAPIURL,
 		proxyURLsProvider: proxyURLsProvider,
 		showSubscription:  showSubscription,
@@ -208,35 +214,77 @@ func truncateUTF8(value string, maxBytes int) string {
 func (n *TelegramNotifier) send(chat telegramChat, message string) error {
 	proxyURLs := []string(nil)
 	if n.proxyURLsProvider != nil {
-		proxyURLs = n.proxyURLsProvider()
+		proxyURLs = n.prioritizeProxyURLs(n.proxyURLsProvider())
 	}
 	if len(proxyURLs) == 0 {
-		return n.sendWithProxy(chat, message, "")
+		_, err := n.sendWithProxy(chat, message, "")
+		return err
 	}
 
 	var lastErr error
 	for _, proxyURL := range proxyURLs {
-		if err := n.sendWithProxy(chat, message, proxyURL); err == nil {
+		sent, err := n.sendWithProxy(chat, message, proxyURL)
+		if err == nil {
+			n.setLastProxyURL(proxyURL)
 			return nil
-		} else {
-			lastErr = err
 		}
+		if sent {
+			return fmt.Errorf("request already sent via Telegram proxy (skipping retries to avoid duplicates): %w", err)
+		}
+		lastErr = err
 	}
-	if err := n.sendWithProxy(chat, message, ""); err == nil {
+	if _, err := n.sendWithProxy(chat, message, ""); err == nil {
 		return nil
 	} else {
 		return fmt.Errorf("all %d online Telegram proxies failed (%v), and direct delivery failed: %w", len(proxyURLs), lastErr, err)
 	}
 }
 
-func (n *TelegramNotifier) sendWithProxy(chat telegramChat, message, proxyURL string) error {
+func (n *TelegramNotifier) prioritizeProxyURLs(proxyURLs []string) []string {
+	n.proxyMu.Lock()
+	preferred := n.lastProxyURL
+	n.proxyMu.Unlock()
+
+	if preferred == "" || len(proxyURLs) <= 1 {
+		return proxyURLs
+	}
+
+	idx := -1
+	for i, proxyURL := range proxyURLs {
+		if proxyURL == preferred {
+			idx = i
+			break
+		}
+	}
+	if idx <= 0 {
+		return proxyURLs
+	}
+
+	reordered := make([]string, 0, len(proxyURLs))
+	reordered = append(reordered, preferred)
+	reordered = append(reordered, proxyURLs[:idx]...)
+	reordered = append(reordered, proxyURLs[idx+1:]...)
+	return reordered
+}
+
+func (n *TelegramNotifier) setLastProxyURL(proxyURL string) {
+	n.proxyMu.Lock()
+	n.lastProxyURL = proxyURL
+	n.proxyMu.Unlock()
+}
+
+// sendWithProxy delivers one message through proxyURL (or directly when empty).
+// It reports requestSent=true once the HTTP request has been written to the
+// connection or a response was received from Telegram, so callers do not retry
+// non-idempotent sendMessage calls and cause duplicate notifications.
+func (n *TelegramNotifier) sendWithProxy(chat telegramChat, message, proxyURL string) (bool, error) {
 	body, err := json.Marshal(struct {
 		ChatID          string `json:"chat_id"`
 		Text            string `json:"text"`
 		MessageThreadID *int64 `json:"message_thread_id,omitempty"`
 	}{ChatID: chat.id, Text: message, MessageThreadID: chat.threadID})
 	if err != nil {
-		return fmt.Errorf("encode request: %w", err)
+		return false, fmt.Errorf("encode request: %w", err)
 	}
 
 	ctx := context.Background()
@@ -245,25 +293,36 @@ func (n *TelegramNotifier) sendWithProxy(chat telegramChat, message, proxyURL st
 		ctx, cancel = context.WithTimeout(ctx, n.client.Timeout)
 	}
 	defer cancel()
+
+	var requestWritten atomic.Bool
+	trace := &httptrace.ClientTrace{
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				requestWritten.Store(true)
+			}
+		},
+	}
+	ctx = httptrace.WithClientTrace(ctx, trace)
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, n.apiURL+"/bot"+n.token+"/sendMessage", bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("create request: %w", err)
+		return false, fmt.Errorf("create request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 
 	client, err := n.notificationClient(proxyURL)
 	if err != nil {
-		return err
+		return false, err
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("send request: %s", strings.ReplaceAll(err.Error(), n.token, "[REDACTED]"))
+		return requestWritten.Load(), fmt.Errorf("send request: %s", strings.ReplaceAll(err.Error(), n.token, "[REDACTED]"))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return fmt.Errorf("Telegram API returned HTTP %d", resp.StatusCode)
+		return true, fmt.Errorf("Telegram API returned HTTP %d", resp.StatusCode)
 	}
-	return nil
+	return true, nil
 }
 
 func (n *TelegramNotifier) notificationClient(proxyURL string) (*http.Client, error) {
@@ -281,6 +340,11 @@ func (n *TelegramNotifier) notificationClient(proxyURL string) (*http.Client, er
 
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = http.ProxyURL(parsedProxyURL)
+	transport.DisableKeepAlives = true
+	transport.TLSHandshakeTimeout = telegramTLSHandshakeTimeout
+	if client.Timeout > 0 && client.Timeout < transport.TLSHandshakeTimeout {
+		transport.TLSHandshakeTimeout = client.Timeout
+	}
 	client.Transport = transport
 	return &client, nil
 }
