@@ -86,7 +86,9 @@ xray_proxy_latency_ms{protocol="vless",address="example.com:443",name="proxy1",s
 GET /config/{stableId}
 ```
 
-Status endpoint for individual proxy, perfect for uptime monitoring.
+When `--web-show-details=true` and server details are visible, this endpoint returns the generated Xray JSON for one server with HTTP 200 regardless of its health. UUIDs, passwords and keys are included in full. For local inspection use `--metrics-host=127.0.0.1`.
+
+Use `GET /config/{stableId}?status=1` for monitoring. When details are hidden, this is also the default behavior.
 
 **Parameters:**
 - `stableId`: 16-character stable identifier hash for the proxy

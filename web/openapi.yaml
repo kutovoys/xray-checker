@@ -9,6 +9,39 @@ security:
   - basicAuth: []
 
 paths:
+  /config/{stableId}:
+    get:
+      summary: Inspect one Xray configuration or check proxy health
+      description: When server details are visible the configuration includes unmasked credentials. Otherwise this endpoint reports health.
+      parameters:
+        - name: stableId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: status
+          in: query
+          description: Set to 1 to request health instead of configuration.
+          schema:
+            type: string
+            enum: ['1']
+      responses:
+        '200':
+          description: Xray configuration or a healthy proxy
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [log, inbounds, outbounds, routing]
+            text/plain:
+              schema:
+                type: string
+                example: OK
+        '404':
+          description: Unknown server or unavailable health result
+        '503':
+          description: Proxy check failed
+
   /api/v1/public/proxies:
     get:
       summary: List all proxies (public)
