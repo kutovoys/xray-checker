@@ -11,6 +11,7 @@ import (
 	"xray-checker/metrics"
 	"xray-checker/models"
 	"xray-checker/subscription"
+	"xray-checker/xray"
 )
 
 var (
@@ -135,8 +136,24 @@ func ConfigStatusHandler(proxyChecker *checker.ProxyChecker) http.HandlerFunc {
 			return
 		}
 
-		if _, exists := proxyChecker.GetProxyByStableID(path); !exists {
+		proxy, exists := proxyChecker.GetProxyByStableID(path)
+		if !exists {
 			http.Error(w, "Config not found", http.StatusNotFound)
+			return
+		}
+
+		// Inspection works even before the first check and for offline nodes.
+		if shouldShowServerDetails() && r.URL.Query().Get("status") != "1" {
+			cfg := config.CLIConfig.Xray
+			body, err := xray.NewConfigGenerator().GenerateConfig([]*models.ProxyConfig{proxy}, cfg.StartPort, cfg.LogLevel)
+			if err != nil {
+				http.Error(w, "Cannot encode Xray configuration", http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.Write(body)
 			return
 		}
 
