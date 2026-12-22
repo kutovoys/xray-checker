@@ -156,6 +156,10 @@ func (pc *ProxyConfig) GenerateStableID() string {
 	case "hysteria":
 		write("ports", pc.HysteriaPorts)
 		write("obfs", pc.HysteriaObfs)
+		// Written only when set, so plain Salamander proxies keep their IDs.
+		if pc.HysteriaObfsPacketSize != "" {
+			write("obfsPacketSize", pc.HysteriaObfsPacketSize)
+		}
 	case "wireguard":
 		// Peer public key and tunnel address are public and distinguish configs;
 		// the private key (a secret) is deliberately excluded.

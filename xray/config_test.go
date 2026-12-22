@@ -315,3 +315,21 @@ func TestGenerateHysteriaConfigSalamanderPacketSize(t *testing.T) {
 		}
 	}
 }
+
+// Setting, changing or removing the Salamander packetSize must refresh the config.
+func TestIsConfigsEqual_DetectsSalamanderPacketSizeChange(t *testing.T) {
+	hysteria := func(packetSize string) []*models.ProxyConfig {
+		return []*models.ProxyConfig{{
+			Protocol: "hysteria", Server: "example.com", Port: 443, HysteriaAuth: "auth",
+			HysteriaObfs: "salamander", HysteriaObfsPassword: "obfs", HysteriaObfsPacketSize: packetSize,
+		}}
+	}
+	if !IsConfigsEqual(hysteria("900-1400"), hysteria("900-1400")) {
+		t.Error("same packetSize must stay equal")
+	}
+	for _, c := range [][2]string{{"", "900-1400"}, {"900-1400", "1200"}, {"900-1400", ""}} {
+		if IsConfigsEqual(hysteria(c[0]), hysteria(c[1])) {
+			t.Errorf("packetSize %q -> %q: change not detected", c[0], c[1])
+		}
+	}
+}
