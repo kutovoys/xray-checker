@@ -1,8 +1,9 @@
 package xray
 
 import (
-	"sort"
-	"strings"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 
 	"xray-checker/models"
 )
@@ -16,28 +17,19 @@ func PrepareProxyConfigs(proxies []*models.ProxyConfig) {
 	models.AssignStableIDs(proxies)
 }
 
-// configSignature combines a proxy's connection-identity hash with a fingerprint
-// of its custom metricsLabels, so a change to labels alone (same connection) is
-// still detected as a subscription change and triggers a refresh (#124).
+// configSignature fingerprints a proxy's whole parsed config. The stable_id is not
+// enough: it leaves out the name and secrets on purpose, so a rename, a rotated
+// password or a changed obfuscation setting would go unnoticed until a restart.
+// Index and StableID are assigned by the checker after parsing and are left out.
 func configSignature(cfg *models.ProxyConfig) string {
-	base := cfg.GenerateStableID()
-	if len(cfg.MetricsLabels) == 0 {
-		return base
-	}
-	keys := make([]string, 0, len(cfg.MetricsLabels))
-	for k := range cfg.MetricsLabels {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	var sb strings.Builder
-	sb.WriteString(base)
-	for _, k := range keys {
-		sb.WriteString("\x1f")
-		sb.WriteString(k)
-		sb.WriteString("\x1e")
-		sb.WriteString(cfg.MetricsLabels[k])
-	}
-	return sb.String()
+	c := *cfg
+	c.Index = 0
+	c.StableID = ""
+	// Marshalling is deterministic (map keys are sorted) and cannot fail for this
+	// struct, which holds only strings, numbers, booleans and collections of strings.
+	b, _ := json.Marshal(c)
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
 }
 
 func IsConfigsEqual(old, new []*models.ProxyConfig) bool {
@@ -45,10 +37,9 @@ func IsConfigsEqual(old, new []*models.ProxyConfig) bool {
 		return false
 	}
 
-	// Compare on the content signature (connection hash + custom-label fingerprint),
-	// not the assigned StableID which may carry a collision suffix, so the comparison
-	// is independent of dedup ordering and detects genuine subscription changes —
-	// including a custom-label edit on an otherwise-unchanged proxy.
+	// Compare on the content signature, not the assigned StableID which may carry a
+	// collision suffix, so the comparison is independent of dedup ordering and detects
+	// any change to a proxy.
 	oldCounts := make(map[string]int, len(old))
 	newCounts := make(map[string]int, len(new))
 

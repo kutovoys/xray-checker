@@ -2,6 +2,7 @@ package checker
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -107,6 +108,16 @@ func proxyMetricKey(proxy *models.ProxyConfig) proxyMetricLabels {
 		stableID:  proxy.StableID,
 		groupName: proxy.GroupName,
 	}
+}
+
+// connectionKey identifies the parsed config without the parts that only describe it.
+// It contains secrets and must stay in memory.
+func connectionKey(proxy *models.ProxyConfig) string {
+	c := *proxy
+	c.Name, c.SubName, c.GroupName, c.MetricsLabels = "", "", "", nil
+	c.Index, c.StableID = 0, ""
+	b, _ := json.Marshal(c) // cannot fail: only strings, numbers, booleans and their collections
+	return string(b)
 }
 
 func (pc *ProxyChecker) checkProxyInternal(proxy *models.ProxyConfig) {
@@ -303,6 +314,33 @@ func (pc *ProxyChecker) checkByDownload(client *http.Client) (bool, string, time
 func (pc *ProxyChecker) UpdateProxies(newProxies []*models.ProxyConfig) {
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
+
+	// Results are keyed by the metric labels, so a renamed proxy would drop out of
+	// /metrics and /config/{id} until its next check. Carry its last result over. The
+	// match is on the connection, not on the stable_id: proxies that differ only by a
+	// secret share a base ID, and a rename can hand the ID of one to another.
+	oldConnections := make(map[proxyMetricLabels]string, len(pc.proxies))
+	oldResults := make(map[string]any, len(pc.proxies))
+	for _, proxy := range pc.proxies {
+		key, connection := proxyMetricKey(proxy), connectionKey(proxy)
+		oldConnections[key] = connection
+		if result, ok := pc.results.Load(key); ok {
+			oldResults[connection] = result
+		}
+	}
+	for _, proxy := range newProxies {
+		key, connection := proxyMetricKey(proxy), connectionKey(proxy)
+		oldConnection, known := oldConnections[key]
+		if known && oldConnection == connection {
+			continue // not renamed, the result is already in place
+		}
+		if result, ok := oldResults[connection]; ok {
+			pc.results.Store(key, result)
+		} else if !known {
+			pc.results.Delete(key) // leftover of a proxy removed earlier
+		}
+	}
+
 	pc.proxies = newProxies
 }
 

@@ -200,3 +200,75 @@ func TestGetProxyResultByStableID_DuplicateNames(t *testing.T) {
 		t.Errorf("id-down should be offline, got found=%v online=%v", found, online)
 	}
 }
+
+// A renamed proxy keeps its stable_id, so its last result must stay visible under the
+// new name until the next check, and the old name must be gone.
+func TestUpdateProxiesKeepsResultOfRenamedProxy(t *testing.T) {
+	old := mkProxy("1.1.1.1", "Old", "ida")
+	pc := NewProxyChecker([]*models.ProxyConfig{old}, 10000, "", 5, "", "", 5, 1, "ip", 0)
+	collector := metrics.NewCollector("", pc)
+	recordUp(pc, old, 100*time.Millisecond)
+
+	pc.UpdateProxies([]*models.ProxyConfig{mkProxy("1.1.1.1", "New", "ida"), mkProxy("2.2.2.2", "Added", "idb")})
+	pc.PruneStaleResults()
+
+	if v, ok := statusValue(t, collector, "ida"); !ok || v != 1 {
+		t.Errorf("renamed proxy must keep status 1, got v=%v ok=%v", v, ok)
+	}
+	if online, _, _, found := pc.GetProxyResultByStableID("ida"); !found || !online {
+		t.Errorf("result lookup by stable_id: online=%v found=%v", online, found)
+	}
+	if got := testutil.CollectAndCount(collector, "xray_proxy_status"); got != 1 {
+		t.Errorf("expected only the renamed proxy, got %d series", got)
+	}
+}
+
+// Proxies that differ only by a secret share a base stable_id, and its suffixes follow
+// the name order. A result must follow the connection, never a reassigned ID.
+func TestUpdateProxiesNeverMixesResultsOfSharedStableID(t *testing.T) {
+	set := func(nameAndPassword ...string) []*models.ProxyConfig {
+		var out []*models.ProxyConfig
+		for i := 0; i < len(nameAndPassword); i += 2 {
+			out = append(out, &models.ProxyConfig{
+				Protocol: "trojan", Server: "example.com", Port: 443, Name: nameAndPassword[i], Password: nameAndPassword[i+1],
+			})
+		}
+		models.AssignStableIDs(out)
+		return out
+	}
+	online := map[string]bool{"good": true, "bad": false}
+
+	cases := map[string]struct {
+		before, after []*models.ProxyConfig
+		known         map[string]bool // passwords whose result must be visible right after the update
+	}{
+		"first removed":        {set("A", "good", "B", "bad"), set("B", "bad"), nil},
+		"first renamed":        {set("A", "good", "B", "bad"), set("B", "bad", "C", "good"), nil},
+		"first added":          {set("B", "good"), set("A", "bad", "B", "good"), map[string]bool{"bad": false}},
+		"names swapped":        {set("A", "good", "B", "bad"), set("A", "bad", "B", "good"), nil},
+		"password also change": {set("A", "good"), set("B", "bad"), map[string]bool{"bad": false}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			pc := NewProxyChecker(tc.before, 10000, "", 5, "", "", 5, 1, "ip", 0)
+			for _, p := range tc.before {
+				pc.results.Store(proxyMetricKey(p), proxyResult{status: online[p.Password], lastCheck: time.Now()})
+			}
+			pc.UpdateProxies(tc.after)
+			pc.PruneStaleResults()
+
+			for _, p := range tc.after {
+				status, _, _, found := pc.GetProxyResultByStableID(p.StableID)
+				if want, listed := tc.known[p.Password]; listed && !want {
+					if found {
+						t.Errorf("%s was never checked but has a result (online=%v)", p.Name, status)
+					}
+					continue
+				}
+				if !found || status != online[p.Password] {
+					t.Errorf("%s: found=%v online=%v, want online=%v", p.Name, found, status, online[p.Password])
+				}
+			}
+		})
+	}
+}
