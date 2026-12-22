@@ -3,6 +3,7 @@ package subscription
 import (
 	"encoding/base64"
 	"net/url"
+	"strings"
 	"testing"
 
 	"xray-checker/models"
@@ -316,6 +317,8 @@ func TestParse_HysteriaSalamanderPacketSize(t *testing.T) {
 		"link zero":                 {link + fm(`0`) + "#hy2", ""},
 		"link sharing endpoint":     {link + fm(`"900-1400"`) + "#hy2" + vless, "900-1400"},
 		"link with obfs only in fm": {"hy2://auth@example.com:443?sni=example.com" + fm(`"900-1400"`) + "#hy2", "900-1400"},
+		"link with IPv6":            {strings.Replace(link, "example.com:443", "[2001:db8::1]:443", 1) + fm(`"900-1400"`) + "#hy2", "900-1400"},
+		"link with long-form IPv6":  {strings.Replace(link, "example.com:443", "[2001:0db8::1]:443", 1) + fm(`"900-1400"`) + "#hy2", "900-1400"},
 		"link with malformed fm":    {link + "&fm=%7Bbroken#hy2", ""},
 		"json without packetSize":   {jsonSub(`{"password":"obfs-pass"}`), ""},
 		"json range":                {jsonSub(`{"password":"obfs-pass","packetSize":"900-1400"}`), "900-1400"},

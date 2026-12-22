@@ -983,15 +983,17 @@ func (p *Parser) parseOriginalLinks(rawData []byte) map[string]*originalLinkData
 
 		data := p.parseShareLink(line)
 		if data != nil {
-			hysteria := data.Scheme == "hysteria2" || data.Scheme == "hy2"
-			result[originalLinkKey(hysteria, data.Server, data.Port)] = &originalLinkData{
+			key := fmt.Sprintf("%s:%d", data.Server, data.Port)
+			result[key] = &originalLinkData{
 				Name:          data.Name,
-				FinalMask:     data.FinalMask,
 				Encryption:    data.Encryption,
 				Type:          data.Type,
 				Path:          data.Path,
 				Host:          data.Host,
 				AllowInsecure: data.AllowInsecure,
+			}
+			if data.FinalMask != "" && (data.Scheme == "hysteria2" || data.Scheme == "hy2") {
+				result[hysteriaMaskKey(data.Server, data.Port)] = &originalLinkData{FinalMask: data.FinalMask}
 			}
 		}
 	}
@@ -999,14 +1001,14 @@ func (p *Parser) parseOriginalLinks(rawData []byte) map[string]*originalLinkData
 	return result
 }
 
-// originalLinkKey keys a link's original data by endpoint. Hysteria2 (UDP) gets its
-// own namespace because it often shares host:port with a TCP proxy on the same node.
-func originalLinkKey(hysteria bool, server string, port int) string {
-	key := fmt.Sprintf("%s:%d", server, port)
-	if hysteria {
-		return "hysteria2|" + key
+// hysteriaMaskKey keys the finalmask of a Hysteria2 link. It is separate from the plain
+// host:port key because a TCP proxy on the same node often shares the endpoint. IPv6
+// addresses are normalized, because libXray rewrites them and adds brackets.
+func hysteriaMaskKey(server string, port int) string {
+	if ip := net.ParseIP(strings.Trim(server, "[]")); ip != nil {
+		server = ip.String()
 	}
-	return key
+	return fmt.Sprintf("hysteria2|%s:%d", server, port)
 }
 
 func (p *Parser) parseShareLink(link string) *parsedLink {
@@ -1429,11 +1431,14 @@ func (p *Parser) convertOutbound(raw json.RawMessage, index int, originalData ma
 		}
 	}
 
-	key := originalLinkKey(pc.Protocol == "hysteria", pc.Server, pc.Port)
-	if orig, ok := originalData[key]; ok {
-		if pc.Protocol == "hysteria" && orig.FinalMask != "" {
+	if pc.Protocol == "hysteria" {
+		if orig, ok := originalData[hysteriaMaskKey(pc.Server, pc.Port)]; ok {
 			applyLinkFinalMask(pc, orig.FinalMask)
 		}
+	}
+
+	key := fmt.Sprintf("%s:%d", pc.Server, pc.Port)
+	if orig, ok := originalData[key]; ok {
 		if pc.Encryption == "" || pc.Encryption == "none" {
 			if orig.Encryption != "" {
 				pc.Encryption = orig.Encryption
