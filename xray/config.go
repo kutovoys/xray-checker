@@ -496,12 +496,18 @@ func (g *ConfigGenerator) generateStreamSettings(proxy *models.ProxyConfig) map[
 			if finalMask == nil {
 				finalMask = map[string]interface{}{}
 			}
+			settings := map[string]interface{}{
+				"password": proxy.HysteriaObfsPassword,
+			}
+			// packetSize switches xray-core to Gecko framing. It must match the server,
+			// which otherwise silently drops the packets.
+			if proxy.HysteriaObfsPacketSize != "" {
+				settings["packetSize"] = proxy.HysteriaObfsPacketSize
+			}
 			finalMask["udp"] = []map[string]interface{}{
 				{
-					"type": "salamander",
-					"settings": map[string]interface{}{
-						"password": proxy.HysteriaObfsPassword,
-					},
+					"type":     "salamander",
+					"settings": settings,
 				},
 			}
 		}

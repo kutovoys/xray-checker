@@ -184,11 +184,13 @@ type libXrayMask struct {
 }
 
 type libXraySalamander struct {
-	Password string `json:"password"`
+	Password   string          `json:"password"`
+	PacketSize json.RawMessage `json:"packetSize"`
 }
 
 type originalLinkData struct {
 	Name          string
+	FinalMask     string
 	Encryption    string
 	Type          string
 	Path          string
@@ -197,7 +199,9 @@ type originalLinkData struct {
 }
 
 type parsedLink struct {
+	Scheme        string
 	Server        string
+	FinalMask     string
 	Port          int
 	Name          string
 	Encryption    string
@@ -988,10 +992,23 @@ func (p *Parser) parseOriginalLinks(rawData []byte) map[string]*originalLinkData
 				Host:          data.Host,
 				AllowInsecure: data.AllowInsecure,
 			}
+			if data.FinalMask != "" && (data.Scheme == "hysteria2" || data.Scheme == "hy2") {
+				result[hysteriaMaskKey(data.Server, data.Port)] = &originalLinkData{FinalMask: data.FinalMask}
+			}
 		}
 	}
 
 	return result
+}
+
+// hysteriaMaskKey keys the finalmask of a Hysteria2 link. It is separate from the plain
+// host:port key because a TCP proxy on the same node often shares the endpoint. IPv6
+// addresses are normalized, because libXray rewrites them and adds brackets.
+func hysteriaMaskKey(server string, port int) string {
+	if ip := net.ParseIP(strings.Trim(server, "[]")); ip != nil {
+		server = ip.String()
+	}
+	return fmt.Sprintf("hysteria2|%s:%d", server, port)
 }
 
 func (p *Parser) parseShareLink(link string) *parsedLink {
@@ -1005,7 +1022,8 @@ func (p *Parser) parseShareLink(link string) *parsedLink {
 	}
 
 	result := &parsedLink{
-		Name: u.Fragment,
+		Scheme: u.Scheme,
+		Name:   u.Fragment,
 	}
 
 	host := u.Hostname()
@@ -1025,6 +1043,7 @@ func (p *Parser) parseShareLink(link string) *parsedLink {
 	result.Encryption = query.Get("encryption")
 	result.Path = query.Get("path")
 	result.Host = query.Get("host")
+	result.FinalMask = query.Get("fm")
 	result.AllowInsecure = query.Get("allowInsecure") == "1" || query.Get("allowInsecure") == "true"
 
 	return result
@@ -1403,11 +1422,18 @@ func (p *Parser) convertOutbound(raw json.RawMessage, index int, originalData ma
 					var sal libXraySalamander
 					if err := json.Unmarshal(*mask.Settings, &sal); err == nil {
 						pc.HysteriaObfsPassword = sal.Password
+						pc.HysteriaObfsPacketSize = parsePacketSize(sal.PacketSize)
 					} else {
 						logger.Debug("Failed to parse salamander settings: %v", err)
 					}
 				}
 			}
+		}
+	}
+
+	if pc.Protocol == "hysteria" {
+		if orig, ok := originalData[hysteriaMaskKey(pc.Server, pc.Port)]; ok {
+			applyLinkFinalMask(pc, orig.FinalMask)
 		}
 	}
 
@@ -1547,4 +1573,43 @@ func (p *Parser) parseSingleConfigFile(data []byte, startIndex int) ([]*models.P
 	}
 
 	return nil, fmt.Errorf("unsupported config format")
+}
+
+// parsePacketSize normalizes a Salamander packetSize, a "min-max" string or a number.
+// Zero means "not set" (libXray emits it for links without a packet size).
+func parsePacketSize(raw json.RawMessage) string {
+	size := strings.TrimSpace(strings.Trim(string(raw), `"`))
+	switch size {
+	case "null", "0", "0-0":
+		return ""
+	}
+	return size
+}
+
+// applyLinkFinalMask reads Salamander settings from the "fm" (finalmask JSON) query
+// parameter of a hysteria2:// link, which libXray ignores for this protocol.
+func applyLinkFinalMask(pc *models.ProxyConfig, fm string) {
+	var mask libXrayFinalMask
+	if err := json.Unmarshal([]byte(fm), &mask); err != nil {
+		logger.Debug("Failed to parse finalmask of %s: %v", pc.Name, err)
+		return
+	}
+	for _, m := range mask.Udp {
+		if m.Type != "salamander" || m.Settings == nil {
+			continue
+		}
+		var sal libXraySalamander
+		if err := json.Unmarshal(*m.Settings, &sal); err != nil {
+			logger.Debug("Failed to parse salamander settings of %s: %v", pc.Name, err)
+			return
+		}
+		if pc.HysteriaObfsPassword == "" {
+			pc.HysteriaObfs = "salamander"
+			pc.HysteriaObfsPassword = sal.Password
+		}
+		if size := parsePacketSize(sal.PacketSize); size != "" {
+			pc.HysteriaObfsPacketSize = size
+		}
+		return
+	}
 }
