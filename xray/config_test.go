@@ -287,3 +287,31 @@ func TestGenerateWireGuardConfigBuild(t *testing.T) {
 		t.Error("expected a wireguard outbound")
 	}
 }
+
+// Salamander packetSize must reach the core config, and only when it is set.
+func TestGenerateHysteriaConfigSalamanderPacketSize(t *testing.T) {
+	for _, size := range []string{"", "1200", "900-1400"} {
+		proxy := &models.ProxyConfig{
+			Protocol: "hysteria", Server: "example.com", Port: 443, Name: "hy2",
+			SNI: "example.com", Security: "tls", HysteriaAuth: "secret-auth",
+			HysteriaObfs: "salamander", HysteriaObfsPassword: "obfs-pass", HysteriaObfsPacketSize: size,
+		}
+		ss := streamSettingsOf(t, buildsWithXrayCore(t, []*models.ProxyConfig{proxy}))
+
+		var fm struct {
+			Udp []struct {
+				Settings map[string]string `json:"settings"`
+			} `json:"udp"`
+		}
+		if err := json.Unmarshal(ss["finalmask"], &fm); err != nil {
+			t.Fatalf("failed to parse finalmask: %v", err)
+		}
+		if len(fm.Udp) != 1 {
+			t.Fatalf("expected one udp mask, got %+v", fm.Udp)
+		}
+		got, ok := fm.Udp[0].Settings["packetSize"]
+		if got != size || ok != (size != "") {
+			t.Errorf("packetSize = %q (present: %v), want %q", got, ok, size)
+		}
+	}
+}

@@ -63,6 +63,9 @@ type ProxyConfig struct {
 	HysteriaHopInterval  int32
 	HysteriaObfs         string
 	HysteriaObfsPassword string
+	// HysteriaObfsPacketSize is the Salamander packetSize ("900-1400"). When set,
+	// xray-core uses Gecko framing, which plain Salamander peers cannot read.
+	HysteriaObfsPacketSize string
 
 	// WireGuard fields (Server/Port hold the peer endpoint).
 	WGPrivateKey    string
@@ -309,6 +312,9 @@ func (pc *ProxyConfig) DebugString() string {
 		}
 		if pc.HysteriaObfs != "" {
 			sb.WriteString(fmt.Sprintf("      Obfs:     %s\n", pc.HysteriaObfs))
+			if pc.HysteriaObfsPacketSize != "" {
+				sb.WriteString(fmt.Sprintf("      ObfsSize: %s\n", pc.HysteriaObfsPacketSize))
+			}
 		}
 	}
 

@@ -2,6 +2,7 @@ package subscription
 
 import (
 	"encoding/base64"
+	"net/url"
 	"testing"
 
 	"xray-checker/models"
@@ -289,5 +290,55 @@ func TestConvertOutboundJSON_MetricsLabels(t *testing.T) {
 	pc3, _ := p.convertOutbound([]byte(`{"protocol":"trojan","tag":"p","settings":{"servers":[{"address":"2.2.2.2","port":443,"password":"pw"}]}}`), 0, nil)
 	if pc3.MetricsLabels != nil {
 		t.Errorf("expected nil MetricsLabels, got %v", pc3.MetricsLabels)
+	}
+}
+
+// Salamander packetSize must survive from both sources: libXray ignores the "fm" query
+// of hysteria2:// links, and the TCP proxy sharing the endpoint must not overwrite it.
+func TestParse_HysteriaSalamanderPacketSize(t *testing.T) {
+	fm := func(size string) string {
+		return "&fm=" + url.QueryEscape(`{"udp":[{"type":"salamander","settings":{"password":"obfs-pass","packetSize":`+size+`}}]}`)
+	}
+	link := "hysteria2://auth@example.com:443?sni=example.com&obfs=salamander&obfs-password=obfs-pass"
+	vless := "\nvless://00000000-0000-0000-0000-000000000000@example.com:443?type=tcp&security=tls&sni=example.com#vless"
+	jsonSub := func(settings string) string {
+		return `[{"remarks":"hy2","outbounds":[{"protocol":"hysteria","tag":"proxy",
+			"settings":{"version":2,"address":"example.com","port":443},
+			"streamSettings":{"network":"hysteria","security":"tls","tlsSettings":{"serverName":"example.com"},
+				"hysteriaSettings":{"version":2,"auth":"auth"},
+				"finalmask":{"udp":[{"type":"salamander","settings":` + settings + `}]}}}]}]`
+	}
+
+	cases := map[string]struct{ sub, want string }{
+		"link without packetSize":   {link + "#hy2", ""},
+		"link range":                {link + fm(`"900-1400"`) + "#hy2", "900-1400"},
+		"link number":               {link + fm(`1200`) + "#hy2", "1200"},
+		"link zero":                 {link + fm(`0`) + "#hy2", ""},
+		"link sharing endpoint":     {link + fm(`"900-1400"`) + "#hy2" + vless, "900-1400"},
+		"link with obfs only in fm": {"hy2://auth@example.com:443?sni=example.com" + fm(`"900-1400"`) + "#hy2", "900-1400"},
+		"link with malformed fm":    {link + "&fm=%7Bbroken#hy2", ""},
+		"json without packetSize":   {jsonSub(`{"password":"obfs-pass"}`), ""},
+		"json range":                {jsonSub(`{"password":"obfs-pass","packetSize":"900-1400"}`), "900-1400"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			res, err := NewParser().Parse(tc.sub)
+			if err != nil {
+				t.Fatalf("parse: %v", err)
+			}
+			for _, pc := range res.Configs {
+				if pc.Protocol != "hysteria" {
+					continue
+				}
+				if pc.HysteriaObfs != "salamander" || pc.HysteriaObfsPassword != "obfs-pass" {
+					t.Errorf("obfs = %q / %q, want salamander / obfs-pass", pc.HysteriaObfs, pc.HysteriaObfsPassword)
+				}
+				if pc.HysteriaObfsPacketSize != tc.want {
+					t.Errorf("packetSize = %q, want %q", pc.HysteriaObfsPacketSize, tc.want)
+				}
+				return
+			}
+			t.Fatal("no hysteria config parsed")
+		})
 	}
 }
